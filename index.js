@@ -1,5 +1,7 @@
-import { extractContent, splitText, stripLeadingStatus } from './text.mjs';
+import { getRequestHeaders } from '../../../../script.js';
+import { extractContent, buildSegments, stripLeadingStatus } from './text.mjs';
 import { ReaderPlayer } from './player.mjs';
+import { createMiniMaxClient } from './minimax.mjs';
 
 const KEY = 'content_reader_v1';
 const synth = window.speechSynthesis;
@@ -15,6 +17,9 @@ function clean(raw) {
     doc.querySelectorAll('script,style,template,iframe,svg,pre,code').forEach(el => el.remove());
     doc.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
     doc.querySelectorAll('p,div,li,section,blockquote').forEach(el => el.append('\n'));
+    doc.querySelectorAll('xy-dialogue').forEach(el => {
+        el.prepend('<xy-dialogue>'); el.append('</xy-dialogue>');
+    });
     const text = (doc.body.textContent ?? '')
         .replace(/```[\s\S]*?```/g, '')
         .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
@@ -41,7 +46,7 @@ function syncButtons() {
 function speak(text, key = null) {
     if (!synth || !window.SpeechSynthesisUtterance) return tell('此浏览器没有提供系统朗读接口。');
     if (!text) return stop('没有找到完整的 <content> 正文，或过滤后正文为空。');
-    player.play(splitText(text), key);
+    player.play(buildSegments(text, settings.mmEnabled), key);
 }
 
 function readMessage(id) {
@@ -102,6 +107,11 @@ function init() {
     ctx.extensionSettings[KEY] ??= { auto: false, rate: 1, voice: '' };
     settings = ctx.extensionSettings[KEY];
     settings.skipStatus ??= true;
+    settings.mmEnabled ??= false;
+    settings.mmVoice ??= '';
+    settings.mmHost ??= 'https://api.minimax.cn';
+    settings.mmModel ??= 'speech-02-hd';
+    settings.mmSpeed ??= 1;
     settings.rate = Math.min(2, Math.max(0.5, Number(settings.rate) || 1));
     player = new ReaderPlayer(synth, text => {
         const utterance = new SpeechSynthesisUtterance(text);
@@ -112,22 +122,33 @@ function init() {
         return utterance;
     }, {
         fallback: /Android/i.test(navigator.userAgent),
+        prepareAudio: createMiniMaxClient(() => settings, getRequestHeaders),
         changed: (state, error) => {
             syncButtons();
-            if (error) tell(`朗读失败（${error}），请切换音色或重新播放。`);
-            else if (state.active) tell(state.paused ? '已暂停，点击同一按钮继续。' : `正在朗读 ${state.index + 1} / ${state.chunks.length}`);
+            if (error) tell(error);
+            else if (state.active) tell(state.paused ? '已暂停，点击同一按钮继续。' : `${state.loading ? '正在生成夏以昼语音' : '正在朗读'} ${state.index + 1} / ${state.chunks.length}`);
             else tell('朗读完成或已停止。');
         },
     });
     panel = document.createElement('div'); panel.id = 'content-reader-settings';
     panel.innerHTML = `<div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b>正文听书 · 0.2.1</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b>正文听书 · 0.3.0</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <p>只读完整的 &lt;content&gt; 正文。每次刷新后，先点击「试音」或播放一次。</p>
         <label><input type="checkbox" data-cr="auto"> 回复完成后自动朗读</label>
         <label><input type="checkbox" data-cr="skip-status"> 跳过正文开头的【状态栏】</label>
         <label>音色 <select class="text_pole" data-cr="voice"></select></label>
         <label>语速 <span data-cr="rate-label"></span><input data-cr="rate" type="range" min="0.5" max="2" step="0.1"></label>
+        <hr><b>夏以昼 · MiniMax</b>
+        <label><input type="checkbox" data-cr="mmEnabled"> 使用 MiniMax 朗读 xy-dialogue 台词</label>
+        <label>官方接口地区<select class="text_pole" data-cr="mmHost"><option value="https://api.minimax.cn">中国站 · api.minimax.cn</option><option value="https://api.minimaxi.com">中国站旧域名 · api.minimaxi.com</option><option value="https://api.minimax.chat">中国站旧域名 · api.minimax.chat</option><option value="https://api.minimax.io">国际站 · api.minimax.io</option></select></label>
+        <label>API Key<input class="text_pole" type="password" autocomplete="off" data-cr="mmKey" placeholder="输入后点击保存；留空沿用已存密钥"></label>
+        <button type="button" class="menu_button" data-cr="save-key">保存 MiniMax 密钥</button>
+        <label>克隆音色 ID<input class="text_pole" data-cr="mmVoice" autocomplete="off"></label>
+        <label>语音模型<input class="text_pole" data-cr="mmModel" placeholder="speech-02-hd"></label>
+        <label>夏以昼语速<input class="text_pole" data-cr="mmSpeed" type="number" min="0.5" max="2" step="0.1"></label>
+        <button type="button" class="menu_button" data-cr="mm-test">夏以昼试音（会调用 MiniMax）</button>
+        <small>仅标记内台词发送给 MiniMax 并按服务计费。密钥保存到酒馆当前用户的密钥存储，与自带 MiniMax 共用。旁白使用系统语音。</small><hr>
         <div class="cr-controls"><button type="button" class="menu_button" data-cr="test">试音 / 开启朗读</button><button type="button" class="menu_button" data-cr="latest">读最新回复</button><button type="button" class="menu_button" data-cr="pause">暂停 / 继续</button><button type="button" class="menu_button" data-cr="stop">停止</button><button type="button" class="menu_button" data-cr="refresh">刷新音色</button></div>
         <p data-cr="status" role="status" aria-live="polite"></p>
         <small>系统语音由设备提供；是否联网取决于所选引擎。锁屏或切后台可能中断。请关闭酒馆原有 TTS 自动播放，避免重叠。</small>
@@ -135,6 +156,34 @@ function init() {
     (document.querySelector('#extensions_settings2') ?? document.querySelector('#extensions_settings'))?.append(panel);
     const get = name => panel.querySelector(`[data-cr="${name}"]`);
     status = get('status'); voiceSelect = get('voice');
+    for (const name of ['mmEnabled', 'mmHost', 'mmVoice', 'mmModel', 'mmSpeed']) {
+        const input = get(name);
+        if (name === 'mmEnabled') input.checked = settings[name];
+        else input.value = settings[name];
+        input.onchange = () => {
+            settings[name] = name === 'mmEnabled' ? input.checked : name === 'mmSpeed' ? Math.min(2, Math.max(0.5, Number(input.value) || 1)) : input.value.trim();
+            input.value = settings[name];
+            save(); stop('MiniMax 设置已保存，请点击试音或播放。');
+        };
+    }
+    get('save-key').onclick = async () => {
+        const key = get('mmKey').value.trim();
+        if (!key) return tell('请输入 API Key 后再保存。');
+        get('save-key').disabled = true;
+        try {
+            const response = await fetch('/api/secrets/write', {
+                method: 'POST', headers: getRequestHeaders(),
+                body: JSON.stringify({ key: 'api_key_minimax', value: key }),
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            get('mmKey').value = ''; tell('MiniMax 密钥已保存，可以试音。');
+        } catch { tell('密钥保存失败，请检查酒馆连接和版本。'); }
+        finally { get('save-key').disabled = false; }
+    };
+    get('mm-test').onclick = () => {
+        armed = true;
+        player.play([{ kind: 'dialogue', text: '我在。先休息一会儿，其他事情交给我。' }], null);
+    };
     get('skip-status').checked = settings.skipStatus;
     get('skip-status').onchange = event => { settings.skipStatus = event.target.checked; save(); stop('过滤设置已保存，请重新播放。'); };
     get('auto').checked = settings.auto;

@@ -47,3 +47,21 @@ export function splitText(text, limit = 140) {
     }
     return result.filter(Boolean);
 }
+
+export function buildSegments(text, useMiniMax) {
+    const segments = [];
+    let cursor = 0;
+    const add = (value, kind) => {
+        const plain = value.replace(/<\/?xy-dialogue\s*>/gi, '').trim();
+        for (const part of splitText(plain, kind === 'dialogue' ? 1000 : 140)) {
+            segments.push({ kind, text: part });
+        }
+    };
+    for (const match of text.matchAll(/<xy-dialogue\s*>([\s\S]*?)<\/xy-dialogue\s*>/gi)) {
+        add(text.slice(cursor, match.index), 'system');
+        add(match[1], useMiniMax ? 'dialogue' : 'system');
+        cursor = match.index + match[0].length;
+    }
+    add(text.slice(cursor), 'system');
+    return segments;
+}
