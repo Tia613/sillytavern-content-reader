@@ -158,7 +158,7 @@ function init() {
     settings.mmAdvanced ??= false;
     const tuning = [
         { key: 'mmSpeed', label: '夏以昼语速', min: 0.5, max: 2, step: 0.1, value: 1 },
-        { key: 'mmVolume', label: '夏以昼音量', min: 0.1, max: 2, step: 0.1, value: 1 },
+        { key: 'mmVolume', label: '夏以昼音量', min: 0.1, max: 10, step: 0.1, value: 1 },
         { key: 'mmPitch', label: '语调 · 低 ↔ 高', min: -12, max: 12, step: 1, value: 0 },
         { key: 'mmDeep', label: '音高效果 · 低沉 ↔ 明亮', min: -100, max: 100, step: 1, value: 0, advanced: true },
         { key: 'mmTimbre', label: '音色 · 浑厚 ↔ 清脆', min: -100, max: 100, step: 1, value: 0, advanced: true },
@@ -190,7 +190,7 @@ function init() {
     });
     panel = document.createElement('div'); panel.id = 'content-reader-settings';
     panel.innerHTML = `<div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b>正文听书 · 0.4.0</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b>正文听书 · 0.4.2</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <p>只读完整的 &lt;content&gt; 正文。每次刷新后，先点击「试音」或播放一次。</p>
         <label><input type="checkbox" data-cr="auto"> 回复完成后自动朗读</label>
@@ -207,6 +207,7 @@ function init() {
         <label>语音模型<input class="text_pole" data-cr="mmModel" placeholder="speech-02-hd"></label>
         <label><input type="checkbox" data-cr="mmAdvanced"> 启用高级音色调节（需服务端插件）</label>
         <button type="button" class="menu_button" data-cr="check-server">检查音色调节服务</button>
+        <p data-cr="server-status" role="status" aria-live="polite"></p>
         ${tuning.map(option => `<label>${option.label} <output data-cr="${option.key}-value"></output><input data-cr="${option.key}" type="range" min="${option.min}" max="${option.max}" step="${option.step}"></label>`).join('')}
         <button type="button" class="menu_button" data-cr="reset-voice">恢复原音色参数</button>
         <p>滑块调整后点击夏以昼试音。情绪为三档，偏男性或女性的听感可结合音高和浑厚度调整。</p>
@@ -242,11 +243,22 @@ function init() {
         settings.paragraphButtons = event.target.checked; save(); addButtons();
     };
     get('check-server').onclick = async () => {
+        const button = get('check-server');
+        const show = message => { get('server-status').textContent = message; tell(message); };
+        button.disabled = true;
+        button.textContent = '正在检查…';
+        show('正在连接音色调节服务…');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10000);
         try {
-            const response = await fetch('/api/plugins/content-reader-voice/status', { headers: getRequestHeaders() });
+            const response = await fetch('/api/plugins/content-reader-voice/status', { headers: getRequestHeaders(), signal: controller.signal, cache: 'no-store' });
             const data = response.ok ? await response.json() : null;
-            tell(data?.id === 'content-reader-voice' ? '音色调节服务已就绪，可以启用高级调节。' : '未找到音色调节服务，请安装服务端插件、开启 enableServerPlugins 并重启酒馆。');
-        } catch { tell('无法连接音色调节服务，请检查酒馆连接。'); }
+            show(data?.id === 'content-reader-voice' ? '音色调节服务已就绪，可以启用高级调节。' : `未找到音色调节服务（HTTP ${response.status}），请检查服务端安装位置、enableServerPlugins 设置并重启酒馆。`);
+        } catch {
+            show(controller.signal.aborted ? '检查超时，请确认酒馆仍在运行后重试。' : '未获得有效的服务响应，请检查酒馆连接与服务端插件是否加载。');
+        } finally {
+            clearTimeout(timer); button.disabled = false; button.textContent = '检查音色调节服务';
+        }
     };
     for (const name of ['mmEnabled', 'mmAdvanced', 'mmHost', 'mmVoice', 'mmModel']) {
         const input = get(name);
