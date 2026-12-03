@@ -1,5 +1,6 @@
 import { getRequestHeaders } from '../../../../script.js';
-import { extractContent, buildSegments, stripLeadingStatus } from './text.mjs';
+import { extractContent, buildSegments, stripLeadingStatus, splitParagraphs } from './text.mjs';
+import { attachParagraphButtons } from './paragraphs.mjs';
 import { ReaderPlayer } from './player.mjs';
 import { createMiniMaxClient } from './minimax.mjs';
 
@@ -7,6 +8,8 @@ const KEY = 'content_reader_v1';
 const synth = window.speechSynthesis;
 let panel, status, voiceSelect, settings;
 let player;
+let activeParagraph = -1;
+const paragraphState = new WeakMap();
 let armed = false, generating = false, pending = new Set(), spoken = new Map();
 const context = () => SillyTavern.getContext();
 const tell = text => { if (status) status.textContent = text; };
@@ -16,7 +19,7 @@ function clean(raw) {
     const doc = new DOMParser().parseFromString(content, 'text/html');
     doc.querySelectorAll('script,style,template,iframe,svg,pre,code').forEach(el => el.remove());
     doc.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
-    doc.querySelectorAll('p,div,li,section,blockquote').forEach(el => el.append('\n'));
+    doc.querySelectorAll('p,div,li,section,blockquote').forEach(el => { el.prepend('\n\n'); el.append('\n\n'); });
     doc.querySelectorAll('xy-dialogue').forEach(el => {
         el.prepend('<xy-dialogue>'); el.append('</xy-dialogue>');
     });
@@ -30,6 +33,7 @@ function clean(raw) {
 }
 
 function stop(message = '已停止') {
+    activeParagraph = -1;
     player?.stop(); tell(message);
 }
 
@@ -41,12 +45,48 @@ function syncButtons() {
         if (button.textContent !== label) button.textContent = label;
         button.setAttribute('aria-label', label);
     });
+    document.querySelectorAll('#chat .cr-paragraph-read').forEach(button => {
+        const id = Number(button.closest('.mes').getAttribute('mesid'));
+        const active = player?.active && player.key === id && Number(button.dataset.paragraph) === activeParagraph;
+        const label = active ? (player.paused ? '▶' : '⏸') : '▶';
+        if (button.textContent !== label) button.textContent = label;
+        button.classList.toggle('cr-playing', Boolean(active));
+    });
 }
 
-function speak(text, key = null) {
+function speak(text, key = null, paragraph = -1) {
     if (!synth || !window.SpeechSynthesisUtterance) return tell('此浏览器没有提供系统朗读接口。');
     if (!text) return stop('没有找到完整的 <content> 正文，或过滤后正文为空。');
     player.play(buildSegments(text, settings.mmEnabled), key);
+    activeParagraph = paragraph;
+    syncButtons();
+}
+
+function readParagraph(id, index) {
+    const message = context().chat[id];
+    if (!message || message.is_user || message.is_system) return;
+    armed = true;
+    if (player.active && player.key === id && activeParagraph === index) return player.toggle();
+    const paragraphs = splitParagraphs(clean(message.mes));
+    speak(paragraphs.slice(index).join('\n\n'), id, index);
+}
+
+function updateParagraphButtons(el, message) {
+    const root = el.querySelector('.mes_text');
+    if (!root) return;
+    if (!settings.paragraphButtons || generating) {
+        root.querySelectorAll('.cr-paragraph-read').forEach(button => button.remove());
+        paragraphState.delete(root);
+        return;
+    }
+    const signature = message.mes + settings.skipStatus;
+    const previous = paragraphState.get(root);
+    const length = root.textContent.replace(/[▶⏸]/g, '').length;
+    if (previous?.signature === signature && previous.length === length
+        && previous.buttons.every(button => root.contains(button))) return;
+    const paragraphs = splitParagraphs(clean(message.mes));
+    attachParagraphButtons(root, paragraphs, index => readParagraph(Number(el.getAttribute('mesid')), index));
+    paragraphState.set(root, { signature, length, buttons: [...root.querySelectorAll('.cr-paragraph-read')] });
 }
 
 function readMessage(id) {
@@ -74,7 +114,9 @@ function addButtons() {
     document.querySelectorAll('#chat .mes').forEach(el => {
         const id = Number(el.getAttribute('mesid'));
         const message = context().chat[id];
-        if (!message || message.is_user || message.is_system || el.querySelector('.cr-read')) return;
+        if (!message || message.is_user || message.is_system) return;
+        updateParagraphButtons(el, message);
+        if (el.querySelector('.cr-read')) return;
         const target = el.querySelector('.mes_buttons');
         if (!target) return;
         const button = document.createElement('button');
@@ -112,6 +154,22 @@ function init() {
     settings.mmHost ??= 'https://api.minimax.cn';
     settings.mmModel ??= 'speech-02-hd';
     settings.mmSpeed ??= 1;
+    settings.paragraphButtons ??= false;
+    settings.mmAdvanced ??= false;
+    const tuning = [
+        { key: 'mmSpeed', label: '夏以昼语速', min: 0.5, max: 2, step: 0.1, value: 1 },
+        { key: 'mmVolume', label: '夏以昼音量', min: 0.1, max: 2, step: 0.1, value: 1 },
+        { key: 'mmPitch', label: '语调 · 低 ↔ 高', min: -12, max: 12, step: 1, value: 0 },
+        { key: 'mmDeep', label: '音高效果 · 低沉 ↔ 明亮', min: -100, max: 100, step: 1, value: 0, advanced: true },
+        { key: 'mmTimbre', label: '音色 · 浑厚 ↔ 清脆', min: -100, max: 100, step: 1, value: 0, advanced: true },
+        { key: 'mmIntensity', label: '力度 · 刚劲 ↔ 轻柔', min: -100, max: 100, step: 1, value: 0, advanced: true },
+        { key: 'mmMood', label: '情绪 · 沉稳 / 自动 / 活泼', min: -1, max: 1, step: 1, value: 0, advanced: true },
+    ];
+    for (const option of tuning) {
+        let value = Number(settings[option.key] ?? option.value);
+        if (option.step === 1) value = Math.round(value);
+        settings[option.key] = Number.isFinite(value) ? Math.min(option.max, Math.max(option.min, value)) : option.value;
+    }
     settings.rate = Math.min(2, Math.max(0.5, Number(settings.rate) || 1));
     player = new ReaderPlayer(synth, text => {
         const utterance = new SpeechSynthesisUtterance(text);
@@ -132,11 +190,12 @@ function init() {
     });
     panel = document.createElement('div'); panel.id = 'content-reader-settings';
     panel.innerHTML = `<div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b>正文听书 · 0.3.0</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b>正文听书 · 0.4.0</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <p>只读完整的 &lt;content&gt; 正文。每次刷新后，先点击「试音」或播放一次。</p>
         <label><input type="checkbox" data-cr="auto"> 回复完成后自动朗读</label>
         <label><input type="checkbox" data-cr="skip-status"> 跳过正文开头的【状态栏】</label>
+        <label><input type="checkbox" data-cr="paragraph-buttons"> 显示段末朗读按钮（从该段读到结尾）</label>
         <label>音色 <select class="text_pole" data-cr="voice"></select></label>
         <label>语速 <span data-cr="rate-label"></span><input data-cr="rate" type="range" min="0.5" max="2" step="0.1"></label>
         <hr><b>夏以昼 · MiniMax</b>
@@ -146,7 +205,11 @@ function init() {
         <button type="button" class="menu_button" data-cr="save-key">保存 MiniMax 密钥</button>
         <label>克隆音色 ID<input class="text_pole" data-cr="mmVoice" autocomplete="off"></label>
         <label>语音模型<input class="text_pole" data-cr="mmModel" placeholder="speech-02-hd"></label>
-        <label>夏以昼语速<input class="text_pole" data-cr="mmSpeed" type="number" min="0.5" max="2" step="0.1"></label>
+        <label><input type="checkbox" data-cr="mmAdvanced"> 启用高级音色调节（需服务端插件）</label>
+        <button type="button" class="menu_button" data-cr="check-server">检查音色调节服务</button>
+        ${tuning.map(option => `<label>${option.label} <output data-cr="${option.key}-value"></output><input data-cr="${option.key}" type="range" min="${option.min}" max="${option.max}" step="${option.step}"></label>`).join('')}
+        <button type="button" class="menu_button" data-cr="reset-voice">恢复原音色参数</button>
+        <p>滑块调整后点击夏以昼试音。情绪为三档，偏男性或女性的听感可结合音高和浑厚度调整。</p>
         <button type="button" class="menu_button" data-cr="mm-test">夏以昼试音（会调用 MiniMax）</button>
         <small>仅标记内台词发送给 MiniMax 并按服务计费。密钥保存到酒馆当前用户的密钥存储，与自带 MiniMax 共用。旁白使用系统语音。</small><hr>
         <div class="cr-controls"><button type="button" class="menu_button" data-cr="test">试音 / 开启朗读</button><button type="button" class="menu_button" data-cr="latest">读最新回复</button><button type="button" class="menu_button" data-cr="pause">暂停 / 继续</button><button type="button" class="menu_button" data-cr="stop">停止</button><button type="button" class="menu_button" data-cr="refresh">刷新音色</button></div>
@@ -156,13 +219,43 @@ function init() {
     (document.querySelector('#extensions_settings2') ?? document.querySelector('#extensions_settings'))?.append(panel);
     const get = name => panel.querySelector(`[data-cr="${name}"]`);
     status = get('status'); voiceSelect = get('voice');
-    for (const name of ['mmEnabled', 'mmHost', 'mmVoice', 'mmModel', 'mmSpeed']) {
+    const refreshTuning = () => {
+        for (const option of tuning) {
+            get(option.key).value = settings[option.key];
+            get(option.key).disabled = Boolean(option.advanced && !settings.mmAdvanced);
+            get(`${option.key}-value`).textContent = option.key === 'mmMood' ? ['沉稳', '自动', '活泼'][settings.mmMood + 1] : String(settings[option.key]);
+        }
+    };
+    for (const option of tuning) {
+        get(option.key).oninput = event => {
+            settings[option.key] = Number(event.target.value);
+            refreshTuning(); save(); stop('音色参数已保存，点击夏以昼试音或重新播放。');
+        };
+    }
+    refreshTuning();
+    get('reset-voice').onclick = () => {
+        for (const option of tuning) settings[option.key] = option.value;
+        refreshTuning(); save(); stop('已恢复原音色参数，可以重新试音。');
+    };
+    get('paragraph-buttons').checked = settings.paragraphButtons;
+    get('paragraph-buttons').onchange = event => {
+        settings.paragraphButtons = event.target.checked; save(); addButtons();
+    };
+    get('check-server').onclick = async () => {
+        try {
+            const response = await fetch('/api/plugins/content-reader-voice/status', { headers: getRequestHeaders() });
+            const data = response.ok ? await response.json() : null;
+            tell(data?.id === 'content-reader-voice' ? '音色调节服务已就绪，可以启用高级调节。' : '未找到音色调节服务，请安装服务端插件、开启 enableServerPlugins 并重启酒馆。');
+        } catch { tell('无法连接音色调节服务，请检查酒馆连接。'); }
+    };
+    for (const name of ['mmEnabled', 'mmAdvanced', 'mmHost', 'mmVoice', 'mmModel']) {
         const input = get(name);
-        if (name === 'mmEnabled') input.checked = settings[name];
+        const checkbox = input.type === 'checkbox';
+        if (checkbox) input.checked = settings[name];
         else input.value = settings[name];
         input.onchange = () => {
-            settings[name] = name === 'mmEnabled' ? input.checked : name === 'mmSpeed' ? Math.min(2, Math.max(0.5, Number(input.value) || 1)) : input.value.trim();
-            input.value = settings[name];
+            settings[name] = checkbox ? input.checked : input.value.trim();
+            refreshTuning();
             save(); stop('MiniMax 设置已保存，请点击试音或播放。');
         };
     }
@@ -207,7 +300,7 @@ function init() {
     const on = (name, fn) => { if (ctx.event_types[name]) ctx.eventSource.on(ctx.event_types[name], fn); };
     on('GENERATION_STARTED', () => { generating = true; pending.clear(); stop('正在生成，等待正文完成。'); });
     on('MESSAGE_RECEIVED', id => { if (Number.isInteger(Number(id))) pending.add(Number(id)); if (!generating) setTimeout(autoRead, 0); });
-    on('GENERATION_ENDED', () => { generating = false; setTimeout(autoRead, 0); });
+    on('GENERATION_ENDED', () => { generating = false; setTimeout(() => { addButtons(); autoRead(); }, 0); });
     on('GENERATION_STOPPED', () => { generating = false; pending.clear(); stop('生成已停止，未自动朗读。'); });
     on('CHAT_CHANGED', () => { generating = false; armed = false; pending.clear(); spoken.clear(); stop('已切换聊天，请点击播放或试音开启朗读。'); });
     for (const name of ['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED']) on(name, () => { pending.clear(); stop('消息已变化，请重新播放。'); });

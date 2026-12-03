@@ -4,3 +4,6 @@
 #content-reader-settings button { min-height: 42px; margin: 0; }
 #content-reader-settings [data-cr="status"] { overflow-wrap: anywhere; }
 .mes_buttons .cr-read { font-size: 12px; padding: 4px 8px; min-height: 32px; width: auto; }
+.cr-paragraph-read { display: inline-flex; align-items: center; justify-content: center; vertical-align: baseline; margin: 0 0 0 0.4em; padding: 2px 7px; min-width: 30px; min-height: 30px; border: 1px solid currentColor; border-radius: 7px; background: transparent; color: inherit; opacity: 0.65; font-size: 0.75em; cursor: pointer; }
+.cr-paragraph-read.cr-playing, .cr-paragraph-read:hover { opacity: 1; }
+#content-reader-settings output { float: right; font-variant-numeric: tabular-nums; }

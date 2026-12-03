@@ -41,7 +41,7 @@ export function stripLeadingStatus(text) {
 
 export function splitText(text, limit = 140) {
     const result = [];
-    for (const sentence of text.match(/[^。！？!?；;\n]+[。！？!?；;\n]*|[。！？!?；;\n]+/gu) ?? []) {
+    for (const sentence of text.match(/[^。！？!?；;\n]+[。！？!?；;\n]*[”’」』"]*|[。！？!?；;\n]+[”’」』"]*/gu) ?? []) {
         const chars = Array.from(sentence.trim());
         while (chars.length) result.push(chars.splice(0, limit).join(''));
     }
@@ -64,4 +64,24 @@ export function buildSegments(text, useMiniMax) {
     }
     add(text.slice(cursor), 'system');
     return segments;
+}
+
+// Keep dialogue routing intact when a dialogue tag spans multiple paragraphs.
+export function splitParagraphs(text) {
+    const paragraphs = [];
+    let dialogue = false;
+    let value = '';
+    const flush = () => {
+        const paragraph = value.trim();
+        if (paragraph.replace(/<\/?xy-dialogue\s*>/gi, '').trim()) paragraphs.push(paragraph);
+        value = '';
+    };
+    for (const part of text.split(/(<\/?xy-dialogue\s*>|\n[\t ]*\n+)/gi)) {
+        if (/^<xy-dialogue/i.test(part)) { dialogue = true; continue; }
+        if (/^<\/xy-dialogue/i.test(part)) { dialogue = false; continue; }
+        if (/^\n[\t ]*\n+$/.test(part)) { flush(); continue; }
+        if (part) value += dialogue ? `<xy-dialogue>${part}</xy-dialogue>` : part;
+    }
+    flush();
+    return paragraphs;
 }

@@ -9,6 +9,11 @@ export class ReaderPlayer {
     stop() {
         this.token++;
         this.controller?.abort();
+        for (const entry of this.prefetchEntries ?? []) {
+            entry.resolve({ error: new DOMException('Aborted', 'AbortError') });
+        }
+        this.prefetchEntries = [];
+        this.prefetched = new Map();
         this.releaseAudio();
         this.active = false; this.paused = false; this.index = 0;
         this.offset = 0; this.boundary = 0; this.chunks = []; this.key = null;
@@ -22,9 +27,44 @@ export class ReaderPlayer {
         if (chunks.some(chunk => chunk.kind === 'dialogue')) {
             this.audio = this.makeAudio();
             this.audio.src = 'data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==';
-            this.audio.play().then(() => { if (!this.audioUrl) this.audio?.pause(); }).catch(() => {});
+            const audio = this.audio;
+            audio.play().then(() => { if (audio === this.audio && !this.audioUrl) audio.pause(); }).catch(() => {});
+            this.prefetch(chunks);
         }
         this.next();
+    }
+    prefetch(chunks) {
+        const controller = new AbortController();
+        this.controller = controller;
+        const entries = [];
+        const byText = new Map();
+        chunks.forEach((chunk, index) => {
+            if (chunk.kind !== 'dialogue') return;
+            let entry = byText.get(chunk.text);
+            if (!entry) {
+                entry = { text: chunk.text };
+                entry.promise = new Promise(resolve => { entry.resolve = resolve; });
+                entries.push(entry);
+                byText.set(chunk.text, entry);
+            }
+            this.prefetched.set(index, entry);
+        });
+        this.prefetchEntries = entries;
+        let cursor = 0;
+        // Start the earliest lines first and bound concurrency to two requests.
+        const worker = async () => {
+            while (!controller.signal.aborted && cursor < entries.length) {
+                const entry = entries[cursor++];
+                try {
+                    const blob = await this.prepareAudio(entry.text, controller.signal);
+                    entry.resolve({ blob });
+                } catch (error) {
+                    // Consume failures here, surface them only if playback reaches this line.
+                    entry.resolve({ error });
+                }
+            }
+        };
+        worker(); worker();
     }
     releaseAudio() {
         if (this.audio) {
@@ -34,12 +74,13 @@ export class ReaderPlayer {
         if (this.audioUrl) URL.revokeObjectURL(this.audioUrl);
         this.audioUrl = null; this.audio = null; this.loading = false;
     }
-    async nextAudio(token, chunk) {
+    async nextAudio(token) {
         this.loading = true; this.changed(this);
-        this.controller = new AbortController();
         try {
-            const blob = await this.prepareAudio(chunk.text, this.controller.signal);
+            const result = await this.prefetched.get(this.index).promise;
             if (token !== this.token) return;
+            if (result.error) throw result.error;
+            const blob = result.blob;
             if (this.audioUrl) URL.revokeObjectURL(this.audioUrl);
             this.audioUrl = URL.createObjectURL(blob);
             this.audio.src = this.audioUrl;
@@ -75,7 +116,7 @@ export class ReaderPlayer {
         }
         const token = this.token;
         const chunk = this.chunks[this.index];
-        if (chunk.kind === 'dialogue') { this.nextAudio(token, chunk); return; }
+        if (chunk.kind === 'dialogue') { this.nextAudio(token); return; }
         const base = this.offset;
         const utterance = this.makeUtterance((chunk.text ?? chunk).slice(base));
         this.current = utterance;
